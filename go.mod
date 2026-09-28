@@ -5,7 +5,7 @@ go 1.27.1
 require (
 	github.com/benpate/derp v0.44.0
 	github.com/benpate/remote v0.25.0
-	github.com/benpate/rosetta v0.42.0
+	github.com/benpate/rosetta v0.43.0
 	github.com/maypok86/otter v1.2.4
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/afero v1.15.0
