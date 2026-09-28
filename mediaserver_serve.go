@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/benpate/derp"
 )
@@ -15,6 +16,12 @@ func (ms MediaServer) Serve(responseWriter http.ResponseWriter, request *http.Re
 	const location = "mediaserver.Serve"
 
 	workingFilename := filespec.WorkingFilename()
+
+	// RULE: HEAD never downloads or processes a file; without a working copy, it is answered
+	// from the caches alone.  A working copy is cheap to describe, so it takes the path below.
+	if (request.Method == http.MethodHead) && !ms.working.Exists(workingFilename) {
+		return ms.serveHead(responseWriter, filespec)
+	}
 
 	// Guarantee that we have a working file to serve, bounded by the request's context
 	if err := ms.ensureWorkingFileExists(request.Context(), filespec); err != nil {
@@ -31,12 +38,7 @@ func (ms MediaServer) Serve(responseWriter http.ResponseWriter, request *http.Re
 	defer derp.ReportFunc(workingFile.Close)
 
 	// Populate header values
-	header := responseWriter.Header()
-	header.Set("ETag", "IMMUTABLE")
-
-	if header.Get("Cache-Control") == "" {
-		header.Set("Cache-Control", "public, max-age=86400, immutable") // Store in public caches for 1 day
-	}
+	setImmutableHeaders(responseWriter.Header())
 
 	// Serve the working file
 	workingFileInfo, err := workingFile.Stat()
@@ -48,6 +50,38 @@ func (ms MediaServer) Serve(responseWriter http.ResponseWriter, request *http.Re
 	http.ServeContent(responseWriter, request, filespec.DownloadFilename(), workingFileInfo.ModTime(), workingFile)
 
 	// Content (should be) served.
+	return nil
+}
+
+// serveHead answers a HEAD request that has no working file, from what the caches already hold.
+func (ms MediaServer) serveHead(responseWriter http.ResponseWriter, filespec FileSpec) error {
+
+	const location = "mediaserver.serveHead"
+
+	// Describe the file the way http.ServeContent would, minus Last-Modified, which a GET
+	// takes from the working copy's creation time and so cannot be known here
+	header := responseWriter.Header()
+	setImmutableHeaders(header)
+	header.Set("Accept-Ranges", "bytes")
+
+	if contentType := filespec.MimeType(); (contentType != "") && (header.Get("Content-Type") == "") {
+		header.Set("Content-Type", contentType)
+	}
+
+	// A processed file reports its true size, with no download
+	if info, err := ms.processed.Stat(filespec.ProcessedPath()); (err == nil) && (info.Size() > 0) {
+		header.Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		responseWriter.WriteHeader(http.StatusOK)
+		return nil
+	}
+
+	// RULE: With nothing processed yet, the original must still exist, so a HEAD fails where its GET would
+	if _, err := ms.original.Stat(filespec.Filename); err != nil {
+		return derp.Wrap(err, location, "Unable to locate original file", filespec)
+	}
+
+	// Leave out Content-Length, which only processing can determine (RFC 9110 s9.3.2)
+	responseWriter.WriteHeader(http.StatusOK)
 	return nil
 }
 
@@ -85,6 +119,16 @@ func (ms MediaServer) ensureWorkingFileExists(ctx context.Context, filespec File
 
 	// Triumph
 	return nil
+}
+
+// setImmutableHeaders marks a served file as unchanging, and cacheable for a day unless the caller set otherwise.
+func setImmutableHeaders(header http.Header) {
+
+	header.Set("ETag", "IMMUTABLE")
+
+	if header.Get("Cache-Control") == "" {
+		header.Set("Cache-Control", "public, max-age=86400, immutable") // Store in public caches for 1 day
+	}
 }
 
 // ServeOriginal returns the original, unprocessed file that was added to the mediaserver
