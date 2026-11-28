@@ -1,15 +1,25 @@
 package mediaserver
 
-import "github.com/benpate/derp"
+import (
+	"errors"
+	"io/fs"
+
+	"github.com/benpate/derp"
+)
 
 // Delete completely removes a file from the MediaServer along with any cached files.
+// A file whose original is already gone is not an error, so Delete is safe to repeat.
 func (ms MediaServer) Delete(filename string) error {
 
 	const location = "mediaserver.Delete"
 
 	// Remove the original upload
 	if err := ms.original.Remove(filename); err != nil {
-		return derp.Wrap(err, location, "Unable to remove media file in 'original' filesystem", filename)
+
+		// An original that is already gone still leaves cached copies to remove
+		if !errors.Is(err, fs.ErrNotExist) {
+			return derp.Wrap(err, location, "Unable to remove media file in 'original' filesystem", filename)
+		}
 	}
 
 	// Remove every processed version from the cache

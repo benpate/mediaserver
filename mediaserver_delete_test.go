@@ -23,6 +23,48 @@ func TestDelete(t *testing.T) {
 	require.False(t, exists)
 }
 
+// TestDelete_MissingOriginal confirms that Delete still removes the cached and working copies
+// when the original is already gone, and that a repeated Delete succeeds.
+func TestDelete_MissingOriginal(t *testing.T) {
+
+	originals := afero.NewMemMapFs()
+	require.NoError(t, afero.WriteFile(originals, "file.txt", []byte("secret"), 0777))
+	ms := newTestServer(t, originals)
+
+	filespec := NewFileSpec()
+	filespec.Filename = "file.txt"
+	filespec.OriginalExtension = ".txt"
+	filespec.Extension = ".txt"
+
+	// One request populates the processed cache and the working directory
+	recorder := httptest.NewRecorder()
+	require.NoError(t, ms.Serve(recorder, httptest.NewRequest(http.MethodGet, "/file.txt", nil), filespec))
+
+	cached, err := afero.Exists(ms.processed, filespec.ProcessedPath())
+	require.NoError(t, err)
+	require.True(t, cached, "the test needs a cached copy to remove")
+
+	// The original disappears on its own, as after a delete that stopped halfway
+	require.NoError(t, originals.Remove("file.txt"))
+
+	// Delete succeeds, and takes the cached and working copies with it
+	require.NoError(t, ms.Delete("file.txt"))
+
+	cached, err = afero.Exists(ms.processed, filespec.ProcessedPath())
+	require.NoError(t, err)
+	require.False(t, cached, "cached copy must not survive Delete")
+	require.False(t, ms.working.Exists(filespec.WorkingFilename()), "working copy must not survive Delete")
+
+	// A second Delete finds nothing at all, and still succeeds
+	require.NoError(t, ms.Delete("file.txt"))
+}
+
+// TestDelete_NeverStored confirms that Delete succeeds for a name that was never stored.
+func TestDelete_NeverStored(t *testing.T) {
+	ms := newTestServer(t, afero.NewMemMapFs())
+	require.NoError(t, ms.Delete("never-stored.txt"))
+}
+
 // TestDelete_OriginalError confirms that Delete fails when the original cannot be removed.
 func TestDelete_OriginalError(t *testing.T) {
 	// Removing from a read-only filesystem fails.
