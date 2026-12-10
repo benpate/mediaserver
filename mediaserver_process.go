@@ -2,7 +2,9 @@ package mediaserver
 
 import (
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -49,20 +51,39 @@ func (ms MediaServer) ensureProcessedFileExists(ctx context.Context, filespec Fi
 		// RULE: Remove the file by the path it was CREATED with, never by cachedFile.Name().
 		// Through nested BasePathFs layers Name() keeps a leading slash that the outer layer does
 		// not strip, so removing by it misses, and the empty file poisons the cache.
-		derp.Report(cachedFile.Close())
-		derp.Report(ms.processed.Remove(filespec.ProcessedPath()))
+		if errClose := cachedFile.Close(); errClose != nil {
+			derp.Report(derp.Wrap(errClose, location, "Unable to close partial processed file", filespec.ProcessedPath()))
+		}
+
+		ms.removeProcessed(filespec)
 		return derp.Wrap(err, location, "Unable to process original file", filespec)
 	}
 
 	// RULE: A failed Close is a failed write. A remote (S3) cache uploads the file here, so
 	// what it left behind may be missing or truncated, and must not be served as the result.
 	if err := cachedFile.Close(); err != nil {
-		derp.Report(ms.processed.Remove(filespec.ProcessedPath()))
+		ms.removeProcessed(filespec)
 		return derp.Wrap(err, location, "Unable to save processed file", filespec)
 	}
 
 	// Great success.
 	return nil
+}
+
+// removeProcessed deletes a partial processed file, and reports any failure except a file that is already gone.
+func (ms MediaServer) removeProcessed(filespec FileSpec) {
+
+	const location = "mediaserver.removeProcessed"
+
+	if err := ms.processed.Remove(filespec.ProcessedPath()); err != nil {
+
+		// The cleanup wants the file gone, and another request's cleanup already removed it
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+
+		derp.Report(derp.Wrap(err, location, "Unable to remove partial processed file", filespec.ProcessedPath()))
+	}
 }
 
 // Process applies the processing steps in the FileSpec to the original file and writes

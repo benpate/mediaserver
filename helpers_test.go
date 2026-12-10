@@ -7,9 +7,11 @@ import (
 	"image/png"
 	"mime"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/benpate/derp"
 	"github.com/benpate/mediaserver/ffmpeg"
 	"github.com/spf13/afero"
 )
@@ -80,4 +82,36 @@ func makePNG(t *testing.T, width int, height int) []byte {
 	}
 
 	return buffer.Bytes()
+}
+
+// captureReports sends every derp.Report to the returned reporter until the test ends.
+func captureReports(t *testing.T) *capturingReporter {
+	t.Helper()
+
+	previous := derp.Reporters()
+	t.Cleanup(func() { derp.SetReporters(previous...) })
+
+	reporter := &capturingReporter{}
+	derp.SetReporters(reporter)
+	return reporter
+}
+
+// capturingReporter is a derp.Reporter that keeps every error it receives.
+type capturingReporter struct {
+	lock   sync.Mutex
+	errors []error
+}
+
+// Report keeps one reported error.
+func (reporter *capturingReporter) Report(err error) {
+	reporter.lock.Lock()
+	defer reporter.lock.Unlock()
+	reporter.errors = append(reporter.errors, err)
+}
+
+// Errors returns a copy of every error reported so far.
+func (reporter *capturingReporter) Errors() []error {
+	reporter.lock.Lock()
+	defer reporter.lock.Unlock()
+	return append([]error(nil), reporter.errors...)
 }
