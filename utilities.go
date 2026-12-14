@@ -184,8 +184,9 @@ func ensureAferoFolderExists(fs afero.Fs, path string) error {
 		return nil
 	}
 
-	// Otherwise, create the folder in Afero
-	if err := fs.Mkdir(path, 0777); err != nil {
+	// Otherwise, create the folder in Afero.
+	// RULE: MkdirAll, not Mkdir, because another request may have created it since the check above.
+	if err := fs.MkdirAll(path, 0777); err != nil {
 		return derp.Wrap(err, location, "Unable to create directory for cached file", path)
 	}
 

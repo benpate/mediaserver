@@ -117,6 +117,58 @@ func TestEnsureAferoFolderExists_MkdirError(t *testing.T) {
 	require.Error(t, ensureAferoFolderExists(readOnly, "uploads"))
 }
 
+// TestEnsureAferoFolderExists_CreatedByAnotherRequest confirms that ensureAferoFolderExists
+// succeeds when another request creates the folder between its check and its create.
+func TestEnsureAferoFolderExists_CreatedByAnotherRequest(t *testing.T) {
+
+	// The folder exists on disk, but the check reports it missing, as it would have a moment earlier
+	disk := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+	require.NoError(t, disk.Mkdir("uploads", 0777))
+
+	require.NoError(t, ensureAferoFolderExists(staleStatFs{Fs: disk}, "uploads"))
+}
+
+// TestEnsureAferoFolderExists_Concurrent confirms that many requests can create the same folder
+// at once, and every one of them succeeds.
+func TestEnsureAferoFolderExists_Concurrent(t *testing.T) {
+
+	const requests = 16
+
+	disk := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+	results := make(chan error, requests)
+
+	// Start every request at once, against a folder that does not exist yet
+	start := make(chan struct{})
+
+	for range requests {
+		go func() {
+			<-start
+			results <- ensureAferoFolderExists(disk, "uploads")
+		}()
+	}
+
+	close(start)
+
+	for range requests {
+		require.NoError(t, <-results)
+	}
+
+	exists, err := afero.DirExists(disk, "uploads")
+	require.NoError(t, err)
+	require.True(t, exists)
+}
+
+// staleStatFs wraps an afero.Fs and reports every path as missing, like a check
+// made just before another request created it.
+type staleStatFs struct {
+	afero.Fs
+}
+
+// Stat reports that the named file does not exist.
+func (fs staleStatFs) Stat(name string) (os.FileInfo, error) {
+	return nil, &os.PathError{Op: "stat", Path: name, Err: os.ErrNotExist}
+}
+
 // TestGetCoverPhoto_FFmpegNotInstalled confirms that getCoverPhoto fails when ffmpeg is not
 // installed.
 func TestGetCoverPhoto_FFmpegNotInstalled(t *testing.T) {
