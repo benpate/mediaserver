@@ -23,7 +23,7 @@ func (ms MediaServer) Serve(responseWriter http.ResponseWriter, request *http.Re
 		return ms.serveHead(responseWriter, filespec)
 	}
 
-	// Guarantee that we have a working file to serve, bounded by the request's context
+	// Guarantee that we have a working file to serve
 	if err := ms.ensureWorkingFileExists(request.Context(), filespec); err != nil {
 		return derp.Wrap(err, location, "Unable to ensure working file exists", filespec)
 	}
@@ -86,7 +86,7 @@ func (ms MediaServer) serveHead(responseWriter http.ResponseWriter, filespec Fil
 }
 
 // ensureWorkingFileExists guarantees that a local working copy of the requested
-// file is present, generating the processed version first when it is missing.
+// file is present, building it when it is missing.
 func (ms MediaServer) ensureWorkingFileExists(ctx context.Context, filespec FileSpec) error {
 
 	const location = "mediaserver.ensureWorkingFileExists"
@@ -94,6 +94,33 @@ func (ms MediaServer) ensureWorkingFileExists(ctx context.Context, filespec File
 	workingFilename := filespec.WorkingFilename()
 
 	// If the working file already exists, then there's nothing more to do.
+	if ms.working.Exists(workingFilename) {
+		return nil
+	}
+
+	// RULE: Only one request builds a file at a time; the rest wait for it and share its result.
+	// The build ignores this request's cancellation, because the requests waiting on it may not.
+	build := func() (any, error) {
+		return nil, ms.buildWorkingFile(context.WithoutCancel(ctx), filespec)
+	}
+
+	if _, err, _ := ms.working.builds.Do(workingFilename, build); err != nil {
+		return derp.Wrap(err, location, "Unable to build working file", filespec)
+	}
+
+	// Ready when you are
+	return nil
+}
+
+// buildWorkingFile writes the working copy of a file, processing the original first
+// when the processed cache does not have it yet.
+func (ms MediaServer) buildWorkingFile(ctx context.Context, filespec FileSpec) error {
+
+	const location = "mediaserver.buildWorkingFile"
+
+	workingFilename := filespec.WorkingFilename()
+
+	// A build that finished just before this one started has already done the work
 	if ms.working.Exists(workingFilename) {
 		return nil
 	}

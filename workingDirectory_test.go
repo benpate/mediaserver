@@ -125,6 +125,76 @@ func TestWorkingDirectory_WriteCopyError(t *testing.T) {
 	require.Error(t, wd.Write("a.txt", errorReader{}))
 }
 
+// TestWorkingDirectory_WriteIsHiddenUntilComplete confirms that a file being written cannot be
+// seen until the whole file is in place.
+func TestWorkingDirectory_WriteIsHiddenUntilComplete(t *testing.T) {
+	wd := NewWorkingDirectory(t.TempDir(), time.Minute, 10)
+	t.Cleanup(wd.Close)
+
+	// Look for the file while Write is still copying into it
+	seenDuringWrite := false
+	reader := probeReader{
+		Reader: strings.NewReader("the whole file"),
+		probe:  func() { seenDuringWrite = seenDuringWrite || wd.Exists("a.txt") },
+	}
+
+	require.NoError(t, wd.Write("a.txt", &reader))
+	require.False(t, seenDuringWrite, "a half-written file must not be visible")
+
+	// Once Write returns, the whole file is there
+	file, err := wd.Open("a.txt")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+
+	contents, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.Equal(t, "the whole file", string(contents))
+}
+
+// TestWorkingDirectory_WriteFailureLeavesNothing confirms that a failed Write leaves no file,
+// finished or partial, in the working folder.
+func TestWorkingDirectory_WriteFailureLeavesNothing(t *testing.T) {
+	folder := t.TempDir()
+	wd := NewWorkingDirectory(folder, time.Minute, 10)
+	t.Cleanup(wd.Close)
+
+	require.Error(t, wd.Write("a.txt", errorReader{}))
+	require.False(t, wd.Exists("a.txt"))
+
+	entries, err := os.ReadDir(folder)
+	require.NoError(t, err)
+	require.Empty(t, entries, "a failed write must not leave a temporary file behind")
+}
+
+// TestWorkingDirectory_WriteRenameError confirms that Write fails, and removes its temporary file,
+// when the finished file cannot be moved into place.
+func TestWorkingDirectory_WriteRenameError(t *testing.T) {
+	folder := t.TempDir()
+	wd := NewWorkingDirectory(folder, time.Minute, 10)
+	t.Cleanup(wd.Close)
+
+	// A folder that already holds the target name blocks the rename
+	require.NoError(t, os.Mkdir(filepath.Join(folder, "a.txt"), 0700))
+	require.Error(t, wd.Write("a.txt", strings.NewReader("AAA")))
+
+	entries, err := os.ReadDir(folder)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "only the blocking folder may remain")
+	require.Equal(t, "a.txt", entries[0].Name())
+}
+
+// probeReader wraps an io.Reader and calls probe before every Read.
+type probeReader struct {
+	io.Reader
+	probe func() // runs before each Read, while the reader's consumer is mid-copy
+}
+
+// Read calls the probe, then reads from the wrapped reader.
+func (reader *probeReader) Read(buffer []byte) (int, error) {
+	reader.probe()
+	return reader.Reader.Read(buffer)
+}
+
 // TestWorkingDirectory_WriteReplaceTriggersListener confirms that writing the same name twice
 // leaves the file on disk after the cache replaces the entry.
 func TestWorkingDirectory_WriteReplaceTriggersListener(t *testing.T) {

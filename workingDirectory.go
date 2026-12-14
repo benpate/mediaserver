@@ -9,6 +9,7 @@ import (
 
 	"github.com/benpate/derp"
 	"github.com/maypok86/otter"
+	"golang.org/x/sync/singleflight"
 )
 
 // WorkingDirectory manages files added and removed to the working directory.
@@ -18,6 +19,7 @@ type WorkingDirectory struct {
 	ttl     time.Duration              // how long an unused working file is kept
 	done    chan struct{}              // closed by Close to signal the background goroutine to stop
 	stopped chan struct{}              // closed by the background goroutine once it has exited
+	builds  singleflight.Group         // working files being built right now, by name
 }
 
 // NewWorkingDirectory returns a fully initialized WorkingDirectory. It launches a
@@ -127,30 +129,32 @@ func (wd *WorkingDirectory) Write(name string, reader io.Reader) error {
 		return derp.Wrap(err, location, "Invalid working filename", name)
 	}
 
-	// Open the file. filename comes from wd.filename, which rejects any name that is
-	// not contained by the working folder.
-	writer, err := os.Create(filename) // #nosec G304
+	// RULE: Write into a temporary file beside the target, then rename it into place,
+	// so that Exists and Open never see a half-written file.
+	writer, err := os.CreateTemp(filepath.Dir(filename), filepath.Base(filename)+".*.tmp")
 
 	if err != nil {
-		return derp.Wrap(err, location, "Creating file", filename)
+		return derp.Wrap(err, location, "Creating temporary file", filename)
 	}
 
-	// Copy the data into the file
+	tempFilename := writer.Name()
+
+	// Copy the data into the temporary file
 	if _, err := io.Copy(writer, reader); err != nil {
-
-		if errClose := writer.Close(); errClose != nil {
-			return derp.Wrap(err, location, "Closing file writer", filename, errClose)
-		}
-
-		if errRemove := os.Remove(filename); errRemove != nil {
-			return derp.Wrap(err, location, "Removing file after copy failure", filename, errRemove)
-		}
-
+		derp.Report(writer.Close())
+		derp.Report(os.Remove(tempFilename))
 		return derp.Wrap(err, location, "Copying data into file", filename)
 	}
 
 	if err := writer.Close(); err != nil {
-		return derp.Wrap(err, location, "Closing file writer", filename, err)
+		derp.Report(os.Remove(tempFilename))
+		return derp.Wrap(err, location, "Closing file writer", filename)
+	}
+
+	// Move the finished file into place
+	if err := os.Rename(tempFilename, filename); err != nil {
+		derp.Report(os.Remove(tempFilename))
+		return derp.Wrap(err, location, "Moving file into place", filename)
 	}
 
 	// Add the file to the cache

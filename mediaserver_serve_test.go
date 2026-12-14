@@ -1,10 +1,14 @@
 package mediaserver
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
@@ -194,4 +198,101 @@ func TestServe_Head_WorkingFileMatchesGet(t *testing.T) {
 
 	require.Equal(t, strconv.Itoa(len(content)), head.Header().Get("Content-Length"))
 	require.Empty(t, head.Body.Bytes())
+}
+
+// TestServe_ConcurrentFirstRequestsBuildOnce confirms that requests arriving together for a file
+// that is not built yet all receive the whole file, from a single build.
+func TestServe_ConcurrentFirstRequestsBuildOnce(t *testing.T) {
+
+	const requests = 8
+
+	originals := &gatedFs{Fs: afero.NewMemMapFs(), gate: make(chan struct{})}
+	content := []byte("a file that every request wants at once")
+	require.NoError(t, afero.WriteFile(originals.Fs, "document", content, 0777))
+
+	ms := newTestServer(t, originals)
+	filespec := FileSpec{Filename: "document", OriginalExtension: ".txt", Extension: ".txt", Cache: true}
+
+	// Open the gate once every request has reached the original, or after a pause if they share one build
+	go func() {
+		for deadline := time.Now().Add(250 * time.Millisecond); (originals.opens.Load() < requests) && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		close(originals.gate)
+	}()
+
+	// Send every request at once
+	results := make(chan *httptest.ResponseRecorder, requests)
+	failures := make(chan error, requests)
+
+	for range requests {
+		go func() {
+			recorder := httptest.NewRecorder()
+			if err := ms.Serve(recorder, httptest.NewRequest(http.MethodGet, "/document", nil), filespec); err != nil {
+				failures <- err
+				return
+			}
+			results <- recorder
+		}()
+	}
+
+	// Every request receives the whole file
+	for range requests {
+		select {
+		case err := <-failures:
+			require.NoError(t, err)
+		case recorder := <-results:
+			require.Equal(t, content, recorder.Body.Bytes())
+		}
+	}
+
+	require.Equal(t, int64(1), originals.opens.Load(), "the file must be built once, not once per request")
+}
+
+// TestServe_CancelledRequestStillBuilds confirms that a build is not abandoned when the request
+// that started it goes away, since other requests may be waiting for the same file.
+func TestServe_CancelledRequestStillBuilds(t *testing.T) {
+	requireWorkingFFmpeg(t)
+
+	originals := afero.NewMemMapFs()
+	require.NoError(t, afero.WriteFile(originals, "photo.png", makePNG(t, 64, 48), 0777))
+
+	ms := newTestServer(t, originals)
+	filespec := FileSpec{Filename: "photo.png", OriginalExtension: ".png", Extension: ".png", Width: 32, Height: 32, Cache: true}
+
+	// The visitor has already left by the time the request is served
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/photo.png", nil)
+
+	require.NoError(t, ms.Serve(recorder, request, filespec))
+	require.True(t, ms.working.Exists(filespec.WorkingFilename()), "the built file is kept for the next request")
+}
+
+// TestBuildWorkingFile_AlreadyBuilt confirms that a build finds a working file that an earlier
+// build finished, and does not process the original again.
+func TestBuildWorkingFile_AlreadyBuilt(t *testing.T) {
+
+	// The original is gone, so any attempt to process it would fail
+	ms := newTestServer(t, nil)
+	filespec := FileSpec{Filename: "document", OriginalExtension: ".txt", Extension: ".txt", Cache: true}
+	require.NoError(t, ms.working.Write(filespec.WorkingFilename(), strings.NewReader("built earlier")))
+
+	require.NoError(t, ms.buildWorkingFile(t.Context(), filespec))
+}
+
+// gatedFs wraps an afero.Fs, counts every Open, and holds each one until the gate is closed.
+type gatedFs struct {
+	afero.Fs
+	opens atomic.Int64  // calls to Open
+	gate  chan struct{} // Open waits until this is closed
+}
+
+// Open counts the call, waits for the gate, then opens the file in the wrapped filesystem.
+func (fs *gatedFs) Open(name string) (afero.File, error) {
+	fs.opens.Add(1)
+	<-fs.gate
+	return fs.Fs.Open(name)
 }
