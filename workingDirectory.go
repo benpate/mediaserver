@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/benpate/derp"
@@ -14,12 +15,13 @@ import (
 
 // WorkingDirectory manages files added and removed to the working directory.
 type WorkingDirectory struct {
-	folder  string                     // local folder that holds the working files
-	cache   otter.Cache[string, int64] // expiration time (unix seconds) of each working file, by name
-	ttl     time.Duration              // how long an unused working file is kept
-	done    chan struct{}              // closed by Close to signal the background goroutine to stop
-	stopped chan struct{}              // closed by the background goroutine once it has exited
-	builds  singleflight.Group         // working files being built right now, by name
+	folder   string                     // local folder that holds the working files
+	cache    otter.Cache[string, int64] // expiration time (unix seconds) of each working file, by name
+	ttl      time.Duration              // how long an unused working file is kept
+	done     chan struct{}              // closed by Close to signal the background goroutine to stop
+	stopped  chan struct{}              // closed by the background goroutine once it has exited
+	builds   singleflight.Group         // joins concurrent builds of one working file, by name
+	building sync.Map                   // names of the working files being built right now
 }
 
 // NewWorkingDirectory returns a fully initialized WorkingDirectory. It launches a
@@ -116,6 +118,25 @@ func (wd *WorkingDirectory) Exists(name string) bool {
 
 	_, err = os.Stat(filename)
 	return err == nil
+}
+
+// build runs fn to build the named working file, or, when a build of that name is
+// already running, waits for it and returns its result.
+func (wd *WorkingDirectory) build(name string, fn func() error) error {
+
+	_, err, _ := wd.builds.Do(name, func() (any, error) {
+		wd.building.Store(name, struct{}{})
+		defer wd.building.Delete(name)
+		return nil, fn()
+	})
+
+	return err
+}
+
+// isBuilding returns TRUE while a build of the named working file is running.
+func (wd *WorkingDirectory) isBuilding(name string) bool {
+	_, found := wd.building.Load(name)
+	return found
 }
 
 // Write adds a new file into the working directory, and sets a TTL for the file to be deleted

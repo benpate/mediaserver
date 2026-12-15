@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,6 +199,44 @@ func TestServe_Head_WorkingFileMatchesGet(t *testing.T) {
 
 	require.Equal(t, strconv.Itoa(len(content)), head.Header().Get("Content-Length"))
 	require.Empty(t, head.Body.Bytes())
+}
+
+// TestServe_Head_DuringBuild confirms that a HEAD arriving while the file is still being processed
+// leaves out Content-Length, rather than reporting the size of a half-written file.
+func TestServe_Head_DuringBuild(t *testing.T) {
+
+	originals := &gatedFs{Fs: afero.NewMemMapFs(), gate: make(chan struct{})}
+	content := []byte("the whole processed document")
+	require.NoError(t, afero.WriteFile(originals.Fs, "document", content, 0777))
+
+	ms := newTestServer(t, originals)
+	filespec := FileSpec{Filename: "document", OriginalExtension: ".txt", Extension: ".txt", Cache: true}
+
+	// Start a GET, whose build waits at the original until the gate opens
+	gateOnce := sync.OnceFunc(func() { close(originals.gate) })
+	t.Cleanup(gateOnce)
+
+	get := httptest.NewRecorder()
+	getResult := make(chan error, 1)
+
+	go func() {
+		getResult <- ms.Serve(get, httptest.NewRequest(http.MethodGet, "/document", nil), filespec)
+	}()
+
+	require.Eventually(t, func() bool { return originals.opens.Load() == 1 }, time.Second, time.Millisecond)
+
+	// Only part of the processed file is written so far
+	require.NoError(t, afero.WriteFile(ms.processed, filespec.ProcessedPath(), content[:8], 0777))
+
+	head := httptest.NewRecorder()
+	require.NoError(t, ms.Serve(head, httptest.NewRequest(http.MethodHead, "/document", nil), filespec))
+	require.Equal(t, http.StatusOK, head.Code)
+	require.Empty(t, head.Header().Get("Content-Length"), "a half-written file has no known length")
+
+	// Once the build finishes, the GET receives the whole file
+	gateOnce()
+	require.NoError(t, <-getResult)
+	require.Equal(t, content, get.Body.Bytes())
 }
 
 // TestServe_ConcurrentFirstRequestsBuildOnce confirms that requests arriving together for a file

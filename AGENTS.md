@@ -12,6 +12,12 @@
 
 - **Working-file removal deletes from disk directly, on purpose.** Otter notifies its deletion listener asynchronously, so `Remove`, `RemoveAll`, and `RemoveByOriginal` call `os.Remove` themselves rather than relying on `onDelete`. Routing them back through the listener would silently reintroduce two bugs: `Close` (which clears the cache and then shuts the processor down) would strand every temp file, and a deleted file would stay servable until the buffer drained.
 
+- **A working file is built once per process, and appears only when complete.** `ensureWorkingFileExists` builds through `WorkingDirectory.build`, which joins concurrent requests for one name, and `Write` renames a finished temporary file into place. Without both, simultaneous first requests each process the file and serve one another's half-written copy (BUG-006147). This coordinates one process only; servers sharing a disk cache can still race.
+
+- **A shared build ignores the cancellation of the request that started it.** Other requests may be waiting on it, and the processing timeout still bounds it.
+
+- **A processed file reports a size only when no build of it is running.** On a local disk the cache file grows while ffmpeg writes it, so `finishedProcessedSize` checks `isBuilding` after its `Stat`, and a HEAD leaves `Content-Length` out mid-build.
+
 - **Working filenames must be contained by the working folder.** `WorkingDirectory.filename` rejects anything `filepath.IsLocal` refuses, because `filepath.Join` *cleans* `../escape` into a real path outside the folder instead of failing. `FileSpec.Filename` is caller-supplied, so this is the only thing standing between an untrusted name and an arbitrary write.
 
 - **`isWorkingFileFor` must stay stricter than `HasPrefix`.** A working name is `Filename` + `_args` + `.ext`, so a plain prefix test would let `abc` match `abcdef.webp` and delete or serve the wrong file.

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benpate/derp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,6 +182,37 @@ func TestWorkingDirectory_WriteRenameError(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1, "only the blocking folder may remain")
 	require.Equal(t, "a.txt", entries[0].Name())
+}
+
+// TestWorkingDirectory_Build confirms that build runs its function, returns its error, and
+// reports the build through isBuilding only while it runs.
+func TestWorkingDirectory_Build(t *testing.T) {
+	wd := NewWorkingDirectory(t.TempDir(), time.Minute, 10)
+	t.Cleanup(wd.Close)
+
+	require.False(t, wd.isBuilding("a.txt"))
+
+	// A build is visible while it runs, and only under its own name
+	seenDuringBuild := false
+	seenOtherName := false
+
+	require.NoError(t, wd.build("a.txt", func() error {
+		seenDuringBuild = wd.isBuilding("a.txt")
+		seenOtherName = wd.isBuilding("b.txt")
+		return nil
+	}))
+
+	require.True(t, seenDuringBuild)
+	require.False(t, seenOtherName)
+	require.False(t, wd.isBuilding("a.txt"), "a finished build is no longer reported")
+
+	// A failed build returns its error, and is not reported afterwards either
+	err := wd.build("a.txt", func() error {
+		return derp.Internal("mediaserver.TestWorkingDirectory_Build", "Simulated build failure")
+	})
+
+	require.Error(t, err)
+	require.False(t, wd.isBuilding("a.txt"))
 }
 
 // probeReader wraps an io.Reader and calls probe before every Read.

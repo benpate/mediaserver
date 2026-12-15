@@ -69,8 +69,8 @@ func (ms MediaServer) serveHead(responseWriter http.ResponseWriter, filespec Fil
 	}
 
 	// A processed file reports its true size, with no download
-	if info, err := ms.processed.Stat(filespec.ProcessedPath()); (err == nil) && (info.Size() > 0) {
-		header.Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	if size := ms.finishedProcessedSize(filespec); size > 0 {
+		header.Set("Content-Length", strconv.FormatInt(size, 10))
 		responseWriter.WriteHeader(http.StatusOK)
 		return nil
 	}
@@ -83,6 +83,26 @@ func (ms MediaServer) serveHead(responseWriter http.ResponseWriter, filespec Fil
 	// Leave out Content-Length, which only processing can determine (RFC 9110 s9.3.2)
 	responseWriter.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// finishedProcessedSize returns the size of the file's processed version, or zero when
+// there is none yet or it is still being written.
+func (ms MediaServer) finishedProcessedSize(filespec FileSpec) int64 {
+
+	info, err := ms.processed.Stat(filespec.ProcessedPath())
+
+	if err != nil {
+		return 0
+	}
+
+	// RULE: A file still being built has only part of its length, so it reports none.
+	// Checking after the Stat misses only a build that finished in the moment between the two.
+	if ms.working.isBuilding(filespec.WorkingFilename()) {
+		return 0
+	}
+
+	// Measure twice, serve once
+	return info.Size()
 }
 
 // ensureWorkingFileExists guarantees that a local working copy of the requested
@@ -100,11 +120,11 @@ func (ms MediaServer) ensureWorkingFileExists(ctx context.Context, filespec File
 
 	// RULE: Only one request builds a file at a time; the rest wait for it and share its result.
 	// The build ignores this request's cancellation, because the requests waiting on it may not.
-	build := func() (any, error) {
-		return nil, ms.buildWorkingFile(context.WithoutCancel(ctx), filespec)
+	build := func() error {
+		return ms.buildWorkingFile(context.WithoutCancel(ctx), filespec)
 	}
 
-	if _, err, _ := ms.working.builds.Do(workingFilename, build); err != nil {
+	if err := ms.working.build(workingFilename, build); err != nil {
 		return derp.Wrap(err, location, "Unable to build working file", filespec)
 	}
 
